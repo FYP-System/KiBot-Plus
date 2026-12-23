@@ -1,0 +1,72 @@
+{% extends 'base.html' %}
+{% set active='courses' %}
+{% block breadcrumb %}Courses{% endblock %}
+{% block body %}
+<div class="page-heading">
+  <p class="eyebrow">Administration / Academic setup</p>
+  <h1>Course and instructor management</h1>
+  <p class="muted">Register lecturer accounts first, then create courses and assign them to the appropriate lecturer.</p>
+</div>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+<section class="panel setup-section">
+  <div class="setup-heading"><span class="setup-step">01</span><div><h2>Register instructor</h2><p class="muted">Create lecturer accounts before assigning courses.</p></div></div>
+  <form action="{{ url_for('admin_add_instructor') }}" method="post" class="form-grid instructor-form">
+    <div class="field"><label for="instructor-username">Username</label><input id="instructor-username" name="username" autocomplete="off" required placeholder="e.g. lecturer01"></div>
+    <div class="field"><label for="instructor-name">Lecturer name</label><input id="instructor-name" name="name" required placeholder="Full name"></div>
+    <div class="field"><label for="instructor-password">Initial password (8+ characters)</label><input id="instructor-password" name="password" type="password" minlength="8" required autocomplete="new-password"></div>
+    <div class="form-submit"><button class="btn" type="submit">Create instructor account</button></div>
+  </form>
+  <div class="registered-instructors">
+    <div class="subsection-heading"><h3>Registered instructors</h3><span class="subtle">{{ instructors|length }} account(s)</span></div>
+    {% if instructors %}
+      <div class="instructor-list">
+        {% for instructor in instructors %}
+          <div class="instructor-item"><span class="instructor-avatar">{{ instructor.name[:1]|upper }}</span><span class="instructor-details"><strong>{{ instructor.name }}</strong><small>@{{ instructor.username }}</small></span><span class="badge">Lecturer</span></div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="empty compact-empty">No lecturer accounts have been registered yet.</p>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel setup-section">
+  <div class="setup-heading"><span class="setup-step">02</span><div><h2>Add course</h2><p class="muted">Create a course and assign it to a registered instructor.</p></div></div>
+  <form method="post" class="form-grid course-create-form">
+    <div class="field"><label for="course-code">Course code</label><input id="course-code" name="code" placeholder="e.g. CSCI 4402" required></div>
+    <div class="field"><label for="course-title">Course title</label><input id="course-title" name="title" placeholder="Course title" required></div>
+    <div class="field"><label for="course-lecturer">Assigned lecturer</label><select id="course-lecturer" name="lecturer_id"><option value="">Unassigned</option>{% for instructor in instructors %}<option value="{{ instructor.id }}">{{ instructor.name }}</option>{% endfor %}</select></div>
+    <div class="field"><label for="course-semester">Semester</label><select id="course-semester" name="semester"><option>Semester 1</option><option>Semester 2</option></select></div>
+    <div class="form-submit"><button class="btn" type="submit">Add course</button></div>
+  </form>
+</section>
+
+<section class="panel registered-courses-section">
+  <div class="panel-title"><div><div class="setup-heading compact-setup-heading"><span class="setup-step">03</span><div><h2>Registered courses</h2><p class="muted">Courses are organised by their assigned lecturer.</p></div></div></div><span class="subtle">{{ courses|length }} course(s)</span></div>
+  {% for group in course_groups %}
+    <div class="course-group">
+      <div class="course-group-heading"><div><h3>{{ group.name }}</h3>{% if group.username %}<small>@{{ group.username }}</small>{% else %}<small>Courses awaiting lecturer assignment</small>{% endif %}</div><span class="group-count">{{ group.courses|length }} course(s)</span></div>
+      <div class="course-admin-grid">
+        {% for c in group.courses %}
+          <article class="course-admin-card">
+            <div class="course-card-heading"><div><p class="eyebrow">{{ c.code }}</p><h3>{{ c.title }}</h3></div><span class="semester-pill">{{ c.semester }}</span></div>
+            <p class="course-enrolment">{{ c.enrolled }} enrolled student(s)</p>
+            <form method="post" class="course-edit-form">
+              <input type="hidden" name="mode" value="edit"><input type="hidden" name="code" value="{{ c.code }}">
+              <div class="field"><label>Course title</label><input name="title" value="{{ c.title }}" required></div>
+              <div class="field"><label>Assigned lecturer</label><select name="lecturer_id"><option value="">Unassigned</option>{% for instructor in instructors %}<option value="{{ instructor.id }}" {% if c.lecturer_id==instructor.id %}selected{% endif %}>{{ instructor.name }}</option>{% endfor %}</select></div>
+              <div class="field"><label>Semester</label><select name="semester"><option {% if c.semester=='Semester 1' %}selected{% endif %}>Semester 1</option><option {% if c.semester=='Semester 2' %}selected{% endif %}>Semester 2</option></select></div>
+              <div class="course-card-actions"><button class="outline-button" type="submit">Save changes</button></div>
+            </form>
+            <form method="post" action="{{ url_for('admin_delete_course',code=c.code) }}" onsubmit="return confirm('Delete course {{ c.code }}?')"><button class="danger-text-button" type="submit">Delete course</button></form>
+          </article>
+        {% endfor %}
+      </div>
+    </div>
+  {% else %}
+    <div class="empty compact-empty">No courses have been registered yet. Add a course above.</div>
+  {% endfor %}
+</section>
+{% endblock %}
+{% block scripts %}{% endblock %}

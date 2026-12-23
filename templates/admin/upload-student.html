@@ -1,0 +1,6 @@
+{% extends 'base.html' %}{% set active='students' %}{% block breadcrumb %}Upload photos{% endblock %}{% block body %}
+<h1>Upload photos: {{ student.name }}</h1><p class="muted">Matric no. {{ student.matric_no }} · {{ count }} saved face images</p>
+<section class="panel"><h2>Register facial images</h2><p>Select clear JPEG or PNG photos of this student only. Use different angles and lighting where possible (15–25 photos recommended). Confirm the student's identity before uploading.</p>
+<form method="post" enctype="multipart/form-data"><div class="field"><label for="photos">Student photos (1–25, maximum 8 MB each)</label><input id="photos" type="file" name="photos" accept="image/jpeg,image/png" multiple required></div><button class="btn" type="submit">Upload &amp; Train Face Model</button></form>
+{% for message in messages %}<p role="status">{{ message }}</p>{% endfor %}
+<p><a href="{{ url_for('capture_student',student_id=student.id) }}">Use camera instead</a> · <a href="{{ url_for('student_list') }}">Return to students</a></p></section>{% endblock %}

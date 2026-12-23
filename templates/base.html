@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{% block title %}KiBot+{% endblock %} · KICT</title>
+  <link rel="stylesheet" href="{{ url_for('static',filename='dashboard.css') }}">
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar">
+    <a class="identity" href="{{ url_for('admin_dashboard' if session.get('role')=='admin' else 'lecturer_dashboard') }}"><span class="identity-symbol">K<span class="dot">.</span></span><span><strong>KiBot+</strong><small>KICT Smart Attendance</small></span></a>
+    <div class="nav-caption">WORKSPACE</div>
+    <nav class="nav">
+      {% if session.get('role')=='admin' %}
+        <a class="{{ 'active' if active=='dashboard' }}" href="{{ url_for('admin_dashboard') }}">▦ <span>Overview</span></a>
+        <a class="{{ 'active' if active=='students' }}" href="{{ url_for('student_list') }}">♙ <span>Students</span></a>
+        <a class="{{ 'active' if active=='courses' }}" href="{{ url_for('admin_courses') }}">▤ <span>Courses</span></a>
+        <a class="{{ 'active' if active=='report' }}" href="{{ url_for('attendance_report') }}">▥ <span>Attendance reports</span></a>
+      {% else %}
+        <a class="{{ 'active' if active=='dashboard' }}" href="{{ url_for('lecturer_dashboard') }}">▦ <span>Overview</span></a>
+        <a class="{{ 'active' if active=='session' }}" href="{{ url_for('attendance_session') }}">◉ <span>Live session</span></a>
+        <a class="{{ 'active' if active=='report' }}" href="{{ url_for('attendance_report') }}">▥ <span>Attendance report</span></a>
+        <a class="{{ 'active' if active=='summary' }}" href="{{ url_for('daily_summary') }}">◫ <span>Daily summary</span></a>
+        <a class="{{ 'active' if active=='courses' }}" href="{{ url_for('my_courses') }}">▤ <span>My courses</span></a>
+      {% endif %}
+    </nav>
+    <div class="sidebar-bottom"><span class="sidebar-role">{{ 'Administrator' if session.get('role')=='admin' else 'Instructor' }}</span><strong>{{ session.get('name','User') }}</strong><a href="{{ url_for('logout') }}">↪ Sign out</a></div>
+  </aside>
+  <div class="content">
+    <header class="topbar"><button class="hamburger" type="button" id="menuToggle" aria-label="Toggle navigation">☰</button><div class="crumb">KICT <span>/</span> {% block breadcrumb %}Overview{% endblock %}</div><div class="top-user"><span class="online-dot"></span>{{ session.get('name','User') }}</div></header>
+    <main class="main">
+      <div class="page-back-row"><button class="page-back-button" id="pageBackButton" type="button" data-fallback="{{ url_for('admin_dashboard' if session.get('role')=='admin' else 'lecturer_dashboard') }}" aria-label="Go back to previous page">← <span>Back</span></button></div>
+      {% block body %}{% endblock %}
+    </main>
+  </div>
+</div>
+<script src="{{ url_for('static',filename='dashboard.js') }}"></script>
+{% block scripts %}{% endblock %}
+{% include 'chatbot.html' %}
+</body>
+</html>
