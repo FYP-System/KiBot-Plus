@@ -1,11 +1,16 @@
-from flask import Flask,render_template,request,redirect,url_for,session,Response,jsonify
-import cv2,time,atexit,shutil,os
+from flask import Flask,render_template,request,redirect,url_for,session,Response,jsonify,g,abort
+from threading import RLock
+from collections import deque
+from datetime import timedelta
+from PIL import Image
+import hashlib
+import cv2,time,shutil,os
 import csv, io, secrets, hmac
 from chatbot import answer_question
 import numpy as np
 from uuid import uuid4
+import sqlite3
 from flask import send_file
-from camera.camera import Camera
 from ai.face_detector import detect_faces
 from ai.face_recognition import train_model,load_recognizer,recognize
 from ai.liveness_detector import PassiveLiveness
@@ -13,13 +18,105 @@ from ai.emotion_detector import predict_emotion
 from database.db import *
 from config import FACES_DIR
 
-app=Flask(__name__); app.secret_key=os.environ.get('KIBOT_SECRET_KEY','kibot-local-development-change-me')
-cam=Camera(); session_running=False; current_session_id=None; current_lecturer_id=None; recognizer=None; live=PassiveLiveness(); last_mark={}
+app=Flask(__name__)
+secret=os.environ.get('KIBOT_SECRET_KEY','')
+if len(secret)<32 or secret=='kibot-local-development-change-me':
+    raise RuntimeError('Set KIBOT_SECRET_KEY to a randomly generated secret (at least 32 characters).')
+app.secret_key=secret
+app.config.update(SESSION_COOKIE_SECURE=os.environ.get('KIBOT_LOCAL_TEST')!='1',SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',PERMANENT_SESSION_LIFETIME=timedelta(hours=8),MAX_CONTENT_LENGTH=202*1024*1024)
+# One process, one active session, serialized AI/database transitions.
+state_lock=RLock()
+rate_lock=RLock()
+limits={}
+session_running=False; current_session_id=None; current_lecturer_id=None; current_browser_id=None; recognizer=None; live=PassiveLiveness(); last_mark={}
+last_frame_at=0.0; last_digest=None; last_activity=0.0
 init_db()
 def reload_recognizer():
     global recognizer; recognizer=load_recognizer()
-reload_recognizer(); atexit.register(cam.release)
+reload_recognizer()
 def require(role): return session.get('role')==role
+
+def csrf_token():
+    if '_csrf' not in session: session['_csrf']=secrets.token_urlsafe(32)
+    return session['_csrf']
+app.jinja_env.globals['csrf_token']=csrf_token
+
+def allow_rate(key, maximum, seconds):
+    now=time.monotonic()
+    with rate_lock:
+        # Bounded memory even if many clients send requests.
+        if len(limits)>=3000:
+            for k in list(limits):
+                if not limits[k] or now-limits[k][-1]>900: limits.pop(k,None)
+            if len(limits)>=3000 and key not in limits: return False
+        q=limits.setdefault(key,deque())
+        while q and now-q[0]>=seconds: q.popleft()
+        if len(q)>=maximum: return False
+        q.append(now); return True
+
+def owns_session():
+    return (require('lecturer') and session_running and current_lecturer_id==current_user_id(session.get('username')) and current_browser_id==session.get('browser_id'))
+
+def close_session():
+    global session_running,current_session_id,current_lecturer_id,current_browser_id,last_digest,last_activity
+    if current_session_id is not None: end_recorded_session(current_session_id)
+    session_running=False; current_session_id=None; current_lecturer_id=None; current_browser_id=None
+    last_digest=None; last_activity=0; last_mark.clear(); live.reset()
+
+@app.before_request
+def enforce_request_security():
+    if request.endpoint=='static': return
+    if request.method=='POST':
+        supplied=request.headers.get('X-CSRF-Token','') or request.form.get('_csrf','')
+        token=session.get('_csrf','')
+        if not token or not hmac.compare_digest(token.encode(),supplied.encode()): abort(403)
+    if request.endpoint=='chatbot_query':
+        if not allow_rate(('chat',request.remote_addr),30,60): return jsonify(answer='Please try again in a minute.'),429
+        return
+    if session.get('role'):
+        user=get_user(session.get('username'))
+        if not user or user['role']!=session.get('role'): session.clear(); abort(403)
+    state_lock.acquire(); g.state_locked=True
+    if session_running and time.monotonic()-last_activity>120:
+        close_session()
+    if session_running and request.method=='POST' and request.endpoint in {'student_list','remove_student','api_capture','upload_student','api_train','admin_courses','admin_delete_course','student_enrollment','admin_student_action','admin_add_instructor'}:
+        return jsonify(ok=False,message='End the active session before changing registration or courses.'),409
+
+@app.teardown_request
+def unlock_state(exc):
+    if getattr(g,'state_locked',False): state_lock.release()
+
+@app.after_request
+def secure_response(response):
+    if request.endpoint!='static': response.headers['Cache-Control']='no-store'
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['X-Frame-Options']='DENY'
+    response.headers['Referrer-Policy']='no-referrer'
+    response.headers['Permissions-Policy']='camera=(self), microphone=()'
+    if app.config['SESSION_COOKIE_SECURE']: response.headers['Strict-Transport-Security']='max-age=31536000'
+    return response
+
+# Only bounded, decoded image data reaches OpenCV. Browser frames are never
+# trusted as proof of physical camera provenance; this is a controlled pilot.
+def decode_image(raw, max_pixels):
+    with Image.open(io.BytesIO(raw)) as img:
+        if img.format not in ('JPEG','PNG') or img.width*img.height>max_pixels:
+            raise ValueError('Unsupported image or dimensions.')
+        img.verify()
+    frame=cv2.imdecode(np.frombuffer(raw,dtype=np.uint8),cv2.IMREAD_COLOR)
+    if frame is None or not frame.size: raise ValueError('Invalid image.')
+    return frame
+
+def browser_frame():
+    if request.mimetype!='image/jpeg' or (request.content_length or 0)>2*1024*1024:
+        raise ValueError('Expected a JPEG frame under 2 MB.')
+    raw=request.stream.read(2*1024*1024+1)
+    if not raw or len(raw)>2*1024*1024: raise ValueError('Invalid frame size.')
+    return decode_image(raw,960*720),hashlib.sha256(raw).digest()
+
+
+@app.get('/healthz')
+def healthz(): return 'ok',200
 
 @app.get('/')
 def home():
@@ -29,11 +126,15 @@ def home():
 def login():
     error=None
     if request.method=='POST':
-        u=get_user(request.form.get('username','').strip().lower()); pw=request.form.get('password',''); role=request.form.get('role','lecturer')
+        username=request.form.get('username','').strip().lower()[:80]
+        if not allow_rate(('login-user',username),10,300) or not allow_rate(('login-ip',request.remote_addr),60,300):
+            return render_template('login.html',error='Too many attempts. Try again in five minutes.'),429
+        u=get_user(username); pw=request.form.get('password','')[:128]; role=request.form.get('role','lecturer')
         if not verify_password(u,pw): error='Invalid username or password.'
         elif u['role']!=role: error='The selected role does not match this account.'
         else:
-            session.update(username=u['username'],name=u['name'],role=u['role'])
+            session.clear(); session.permanent=True
+            session.update(username=u['username'],name=u['name'],role=u['role'],browser_id=secrets.token_urlsafe(24))
             return redirect(url_for('admin_dashboard' if role=='admin' else 'lecturer_dashboard'))
     return render_template('login.html',error=error)
 
@@ -74,9 +175,9 @@ def api_capture(student_id):
     if not require('admin'): return jsonify(ok=False,message='Unauthorized'),403
     if session_running: return jsonify(ok=False,message='Camera busy with an attendance session.'),409
     if student_by_id(student_id) is None: return jsonify(ok=False,message='Student not found'),404
-    if not cam.open(): return jsonify(ok=False,message='Camera unavailable'),503
-    ok,frame=cam.read()
-    if not ok: return jsonify(ok=False,message='Camera could not be opened.'),500
+    if not allow_rate(('capture',session['username']),40,60): return jsonify(ok=False,message='Capture rate limit reached.'),429
+    try: frame,_=browser_frame()
+    except Exception: return jsonify(ok=False,message='Invalid camera frame.'),400
     gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY); faces=detect_faces(gray)
     if len(faces)!=1: return jsonify(ok=False,message='Show exactly one face to the camera.'),400
     x,y,w,h=faces[0]; face=cv2.resize(gray[y:y+h,x:x+w],(200,200)); folder=FACES_DIR/str(student_id); folder.mkdir(parents=True,exist_ok=True)
@@ -102,7 +203,7 @@ def upload_student(student_id):
                         messages.append(f'Photo {i}: empty or exceeds 8 MB.'); continue
                     if not (raw.startswith(b'\xff\xd8\xff') or raw.startswith(b'\x89PNG\r\n\x1a\n')):
                         messages.append(f'Photo {i}: use JPEG or PNG.'); continue
-                    gray=cv2.imdecode(np.frombuffer(raw,dtype=np.uint8),cv2.IMREAD_GRAYSCALE)
+                    gray=cv2.cvtColor(decode_image(raw,16_000_000),cv2.COLOR_BGR2GRAY)
                     if gray is None or gray.size==0:
                         messages.append(f'Photo {i}: invalid image.'); continue
                     faces=detect_faces(gray)
@@ -114,7 +215,7 @@ def upload_student(student_id):
                     if not cv2.imwrite(str(folder/f'{uuid4().hex}.jpg'),face):
                         messages.append(f'Photo {i}: could not save face.'); continue
                     saved+=1
-                except (cv2.error,OSError,ValueError):
+                except (cv2.error,OSError,ValueError,Image.DecompressionBombError):
                     messages.append(f'Photo {i}: could not process image.')
             if saved:
                 try:
@@ -136,7 +237,7 @@ def attendance_session():
     return render_template('lecturer/attendance-session.html',lecturer_name=session.get('name','Lecturer'),courses=courses_for(current_user_id(session['username'])))
 @app.post('/start-session')
 def start_session():
-    global session_running,current_session_id,current_lecturer_id
+    global session_running,current_session_id,current_lecturer_id,current_browser_id,last_activity,last_frame_at,last_digest
     if not require('lecturer'): return jsonify(ok=False,message='Unauthorized'),403
     selected=request.form.get('course','')
     uid=current_user_id(session['username'])
@@ -145,79 +246,71 @@ def start_session():
     try:
         trained, training_message = train_model(); reload_recognizer()
     except Exception as exc:
-        return jsonify(ok=False,message=f'Face model error: {exc}'),500
-    if not cam.open(): return jsonify(ok=False,message='Camera could not be opened.'),500
+        app.logger.exception('Face model training failed')
+        return jsonify(ok=False,message='Face model error; contact the administrator.'),500
     live.reset(); liveness_ready=live.load()
+    if not liveness_ready: return jsonify(ok=False,message='Liveness model unavailable; contact the administrator.'),503
+    if not trained: return jsonify(ok=False,message=training_message),409
     current_lecturer_id=uid; current_session_id=start_recorded_session(selected,uid)
+    current_browser_id=session['browser_id']; last_activity=time.monotonic(); last_frame_at=0; last_digest=None
     last_mark.clear()
     session_running=True
-    warning='' if liveness_ready else ' Liveness unavailable: run python setup_liveness.py on this computer, then restart KiBot+. Attendance remains blocked until verification succeeds.'
-    return jsonify(ok=True,message=f'Attendance session started. {training_message}'+warning,session_id=current_session_id,liveness_ready=liveness_ready)
+    return jsonify(ok=True,message=f'Attendance session started. {training_message}',session_id=current_session_id,liveness_ready=True)
 @app.post('/end-session')
 def end_session():
-    global session_running,current_session_id,current_lecturer_id
-    if not require('lecturer'): return jsonify(ok=False,message='Unauthorized'),403
-    if current_lecturer_id!=current_user_id(session['username']): return jsonify(ok=False,message='Not your session.'),403
-    session_running=False
-    if current_session_id: end_recorded_session(current_session_id)
-    current_session_id=None; current_lecturer_id=None; cam.release(); return jsonify(ok=True,message='Attendance session ended.')
+    if not owns_session(): return jsonify(ok=False,message='No active session owned by this browser.'),403
+    close_session(); return jsonify(ok=True,message='Attendance session ended.')
 
-def generate_frames():
-    while True:
-        if not session_running: time.sleep(.1); continue
-        ok,frame=cam.read()
-        if not ok: time.sleep(.1); continue
-        gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-        clean_frame=frame.copy()
-        for box in detect_faces(gray):
-            x,y,w,h=[int(v) for v in box]
-            sid,distance=recognize(recognizer,gray,box) if recognizer is not None else (None,None)
-            student=student_by_id(sid) if sid is not None else None
-            emotion=predict_emotion(clean_frame,box)
-            name='Unknown'; is_live,live_detail=live.check(clean_frame,box,sid if student else None); attendance='Not recorded'
-            color=(0,165,255)
-            if student:
-                name=f"{student['name']} ({student['matric_no']})"
-                color=(0,200,0) if is_live else (0,165,255)
-                if sid in last_mark: attendance='Recorded'
-                elif not is_live: attendance='Waiting for liveness'
-                elif session_running and current_session_id:
-                    if mark_event(current_session_id,sid,emotion,None):
-                        last_mark[sid]=True; attendance='Recorded'
-                    else: attendance='Not eligible for this course'
-            elif recognizer is None: attendance='No trained faces'
-            lines=[name, f"Emotion: {emotion or 'Unavailable'}", f"Liveness: {live_detail}", f"Attendance: {attendance}"]
-            cv2.rectangle(frame,(x,y),(x+w,y+h),color,2)
-            font=cv2.FONT_HERSHEY_SIMPLEX; scale=.52; step=22
-            width=max(cv2.getTextSize(t,font,scale,1)[0][0] for t in lines)+12
-            left=max(0,min(x,frame.shape[1]-width)); height=step*len(lines)+8
-            top=y+h+3 if y+h+3+height<=frame.shape[0] else max(0,y-height-3)
-            cv2.rectangle(frame,(left,top),(min(frame.shape[1]-1,left+width),min(frame.shape[0]-1,top+height)),(20,20,20),-1)
-            for i,t in enumerate(lines):
-                cv2.putText(frame,t,(left+6,top+18+i*step),font,scale,color if i==0 else (255,255,255),1,cv2.LINE_AA)
-        ok,buf=cv2.imencode('.jpg',frame)
-        if ok: yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n'+buf.tobytes()+b'\r\n'
-@app.route('/video-feed')
-def video_feed():
-    if not require('lecturer') or current_lecturer_id!=current_user_id(session['username']): return 'Unauthorized',403
-    return Response(generate_frames(),mimetype='multipart/x-mixed-replace; boundary=frame')
-@app.route('/capture-feed')
-def capture_feed():
-    if not require('admin'): return 'Unauthorized',403
-    if session_running: return 'Camera is currently in an attendance session.',409
-    if not cam.open(): return 'Camera unavailable',503
-    def raw():
-        while True:
-            ok,f=cam.read()
-            if not ok: time.sleep(.1); continue
-            gray=cv2.cvtColor(f,cv2.COLOR_BGR2GRAY)
-            for x,y,w,h in detect_faces(gray): cv2.rectangle(f,(x,y),(x+w,y+h),(255,255,255),2)
-            ok,b=cv2.imencode('.jpg',f)
-            if ok: yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n'+b.tobytes()+b'\r\n'
-    return Response(raw(),mimetype='multipart/x-mixed-replace; boundary=frame')
+@app.post('/api/session/frame')
+def process_browser_frame():
+    global last_frame_at,last_digest,last_activity
+    if not owns_session(): return jsonify(ok=False,message='Session expired or not owned by this browser.'),403
+    now=time.monotonic()
+    if now-last_frame_at<0.16: return jsonify(ok=False,message='Too many frames.'),429
+    last_frame_at=now
+    try: frame,digest=browser_frame()
+    except Exception: return jsonify(ok=False,message='Invalid camera frame.'),400
+    if digest==last_digest: return jsonify(ok=False,message='Repeated frame; waiting for a new image.'),409
+    last_digest=digest; last_activity=now
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    clean_frame=frame.copy()
+    boxes=detect_faces(gray)
+    # At most one live observation per identity per submitted frame.
+    seen=set()
+    for box in boxes:
+        x,y,w,h=[int(v) for v in box]
+        sid,distance=recognize(recognizer,gray,box) if recognizer is not None else (None,None)
+        student=student_by_id(sid) if sid is not None else None
+        emotion=predict_emotion(clean_frame,box)
+        name='Unknown'; is_live,live_detail=live.check(clean_frame,box,sid if student and sid not in seen else None); attendance='Not recorded'
+        if student: seen.add(sid)
+        color=(0,165,255)
+        if student:
+            name=f"{student['name']} ({student['matric_no']})"
+            color=(0,200,0) if is_live else (0,165,255)
+            if sid in last_mark: attendance='Recorded'
+            elif not is_live: attendance='Waiting for liveness'
+            elif session_running and current_session_id:
+                if mark_event(current_session_id,sid,emotion,None):
+                    last_mark[sid]=True; attendance='Recorded'
+                else: attendance='Not eligible for this course'
+        elif recognizer is None: attendance='No trained faces'
+        lines=[name, f"Emotion: {emotion or 'Unavailable'}", f"Liveness: {live_detail}", f"Attendance: {attendance}"]
+        cv2.rectangle(frame,(x,y),(x+w,y+h),color,2)
+        font=cv2.FONT_HERSHEY_SIMPLEX; scale=.52; step=22
+        width=max(cv2.getTextSize(t,font,scale,1)[0][0] for t in lines)+12
+        left=max(0,min(x,frame.shape[1]-width)); height=step*len(lines)+8
+        top=y+h+3 if y+h+3+height<=frame.shape[0] else max(0,y-height-3)
+        cv2.rectangle(frame,(left,top),(min(frame.shape[1]-1,left+width),min(frame.shape[0]-1,top+height)),(20,20,20),-1)
+        for i,t in enumerate(lines):
+            cv2.putText(frame,t,(left+6,top+18+i*step),font,scale,color if i==0 else (255,255,255),1,cv2.LINE_AA)
+    ok,buf=cv2.imencode('.jpg',frame,[cv2.IMWRITE_JPEG_QUALITY,80])
+    if not ok: return jsonify(ok=False,message='Frame processing failed.'),500
+    return Response(buf.tobytes(),mimetype='image/jpeg')
+
 @app.route('/api/session/recognized')
 def session_recognized():
-    if not require('lecturer') or current_lecturer_id!=current_user_id(session['username']):
+    if not owns_session():
         return jsonify(ok=False,message='Unauthorized'),403
     if current_session_id is None:
         return jsonify(ok=True,students=[])
@@ -313,11 +406,13 @@ def admin_courses():
     if request.method=='POST':
         try:
             code=request.form['code'].strip().upper(); title=request.form['title'].strip()
-            if not code or not title: raise ValueError('Code and title required')
+            if not code or not title or len(code)>40 or len(title)>200: raise ValueError('Valid course code and title required')
+            assigned=request.form.get('lecturer_id','')
+            if assigned and assigned not in [str(x['id']) for x in instructors()]: raise ValueError('Choose a registered lecturer.')
             if request.form.get('mode')=='edit': update_course(code,title,request.form.get('lecturer_id'),request.form.get('semester','Semester 1'))
             else: create_course(code,title,request.form.get('lecturer_id'),request.form.get('semester','Semester 1'))
             return redirect(url_for('admin_courses'))
-        except Exception as exc: error=str(exc)
+        except (ValueError,sqlite3.IntegrityError): error='Invalid or duplicate course details.'
     lecturer_rows=[dict(row) for row in instructors()]
     course_rows=[dict(row) for row in courses_for()]
     course_groups=[]
@@ -348,6 +443,8 @@ def student_profile(student_id):
 def student_enrollment(student_id):
     if not require('admin'): return 'Unauthorized',403
     code=request.form.get('course',''); action=request.form.get('action')
+    if student_by_id(student_id) is None: return 'Student not found',404
+    if action not in ('enroll','unenroll'): return 'Invalid action',400
     if code not in [c['code'] for c in courses_for()]: return 'Invalid course',400
     (enroll if action=='enroll' else unenroll)(student_id,code)
     return redirect(url_for('student_profile',student_id=student_id))
@@ -356,6 +453,7 @@ def student_enrollment(student_id):
 def admin_student_action(student_id):
     if not require('admin'): return 'Unauthorized',403
     action=request.form.get('action','')
+    if student_by_id(student_id) is None: return 'Student not found',404
     if action not in ('warn','bar','unbar'): return 'Invalid action',400
     student_action(student_id,action,request.form.get('note','').strip())
     return redirect(url_for('student_profile',student_id=student_id))
@@ -364,7 +462,7 @@ def admin_student_action(student_id):
 def admin_add_instructor():
     if not require('admin'): return 'Unauthorized',403
     try: create_instructor(request.form.get('username','').strip(),request.form.get('name','').strip(),request.form.get('password',''))
-    except Exception as e: return f'Could not create lecturer: {e}',400
+    except (ValueError,sqlite3.IntegrityError): return 'Could not create lecturer. Check the username and password requirements.',400
     return redirect(url_for('admin_courses'))
 
 @app.route('/students/<int:student_id>/face')
@@ -375,9 +473,10 @@ def registered_face(student_id):
     if not faces: return 'No registered face',404
     return send_file(faces[0],mimetype='image/jpeg')
 
-@app.route('/logout')
+@app.post('/logout')
 def logout():
-    global session_running
-    # Logging out must not terminate another instructor's active session.
+    if owns_session(): close_session()
     session.clear(); return redirect(url_for('login'))
-if __name__=='__main__': app.run(host='0.0.0.0',port=5000,debug=False,threaded=True)
+if __name__=='__main__':
+    if os.environ.get('KIBOT_LOCAL_TEST')!='1': raise RuntimeError('Use the production server command; direct app.py is for local testing only.')
+    app.run(host='127.0.0.1',port=5000,debug=False,threaded=True)

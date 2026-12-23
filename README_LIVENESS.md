@@ -1,3 +1,7 @@
+# Cloud deployment note
+
+The cloud Dockerfile runs `setup_liveness.py` automatically when building the server image. Browser users do not need to run these commands. The instructions below describe local model setup for developers; the Raspberry Pi version remains on `main`. Browser-submitted frames do not prove physical camera provenance. Real-camera and replay tests are required before actual attendance use.
+
 # KiBot+ passive liveness: Raspberry Pi and Windows
 
 The liveness algorithm is unchanged: MiniFASNetV2 passive inference using PyTorch CPU, model file `2.7_80x80_MiniFASNetV2.pth` from Silent-Face-Anti-Spoofing, BGR face crops and upstream preprocessing. The initial threshold is 85%, with three consecutive qualifying observations spaced under one second apart for the same registered identity. The displayed percentage is the raw live-class model score, not a calibrated probability. No GPIO or Raspberry Pi hardware is required for inference.

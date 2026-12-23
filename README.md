@@ -1,72 +1,31 @@
-# KiBot+ — KICT Smart Attendance and Emotion Recognition System (prototype)
+# KiBot+ — centralized cloud pilot
 
-## Folder layout
-- `app.py` — Flask routes, camera and session logic
-- `database/db.py` — SQLite tables and queries (database is created automatically)
-- `templates/admin/` — administrator pages
-- `templates/lecturer/` — lecturer pages
-- `templates/base.html` — shared sidebar/navigation
-- `static/dashboard.css`, `static/dashboard.js` — new responsive interface
-- `ai/`, `camera/` — existing experimental recognition and camera code
+This branch is a separate online adaptation of the Raspberry Pi FYP application. Do not overwrite or merge it into the working `main` branch. It hosts one institution's database and permits one active attendance session at a time. Authorized administrators register students and lecturers; lecturers start sessions for assigned courses. Users only need an HTTPS browser and webcam. Administrators arrange participant consent; do not use real student records until your institution has approved the service and security and biometric validation are complete.
 
-## First run on Raspberry Pi (64-bit OS)
-```bash
-sudo apt update
-sudo apt install -y python3-venv
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python setup_liveness.py
-python app.py
-```
-Open http://127.0.0.1:5000 on the host computer, or http://<PI-IP>:5000 on the same LAN.
+## What changed
 
-## First run on Windows (64-bit Python 3.11 or 3.12 recommended)
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe setup_liveness.py
-.\.venv\Scripts\python.exe app.py
-```
-Open http://127.0.0.1:5000. Using the venv Python directly avoids PowerShell activation-policy errors. If dependencies and liveness already work on this computer, you only need the final command. The webcam must be connected to, and accessible by, the computer running Flask. The same attendance and liveness logic is used on both platforms.
+- `getUserMedia()` requests the visitor's camera, with consent, in the browser; JPEG frames are sent sequentially over HTTPS to the authorized server session. Camera tracks are stopped on exit. Registration can capture or upload photos; only enrolled cropped faces and attendance records persist. Live frames are not written to disk by the application.
+- Haar cascade, LBPH, FER-2013 model and MiniFASNetV2 model architecture/85% threshold/three observations under one second apart are preserved. Duplicate identical frames and unauthorized submissions are rejected. No attendance if liveness is unavailable. The service processes webcam images on its server; it cannot prove that submitted images were produced by a physical camera rather than a virtual camera or a modified client. Real-camera, network and replay testing are essential. The code is a research pilot, not a fraud-proof or production-certified attendance service.
+- Login, form CSRF tokens, session-bound frame endpoint, rate limits, secure cookies over HTTPS, no-store private responses, single worker and serialized model updates. Default admin password is removed. The administrator account is `admin` with a deployment-specific password set as a secret environment variable, not a committed file. Lecturer passwords require 12–128 characters. No public registration or multi-tenant accounts.
+- The original dashboard, course/student management, session deletion and ID reuse, CSV reporting and chatbot remain. The model is downloaded from the pinned upstream source, validated by `setup_liveness.py`, and set up at build time. The optional expression labels are observations, not proof of emotion or engagement; do not use them to make disciplinary decisions.
+- An active session expires after 2 minutes of inactivity, evaluated at the next request; abandoned sessions are ended after restart, and partial recorded attendance remains. End every session deliberately. The system accepts one attendance session across the instance at a time. Do not scale to multiple replicas or workers.
 
-## Getting started
-1. Log in as `admin` / `admin` **only for local testing**. Change this password before using with real student data.
-2. Go to Admin → Courses. Register instructor accounts first, then create courses and assign them to the appropriate lecturer. The registered course list is grouped by lecturer.
-3. Go to Admin → Students, register a student, capture 15–25 images, and train the face model.
-4. Open the student's Manage page to enroll them in the relevant course(s).
-5. Log out, then log in as the instructor. Start a session for an assigned course.
-6. Lecturers can delete their own inactive test sessions in Attendance report by selecting the course and session, pressing Delete session and confirming. The session and its attendance events are permanently deleted. End an active session first.
-7. The dashboards and reports read real enrollment and recorded attendance events. No demo students, attendance or sample charts are inserted. A Back button is available throughout the administrator and lecturer portal to return to the previous page (or the role dashboard when opened directly).
+## Cloud setup (Docker-capable host, e.g. Render)
 
-SQLite is created automatically at `data/kibot.db`. The first launch creates **only the admin account**; the old sample lecturers and courses are not inserted on a fresh database. If an existing database is present, it is preserved. Back up `data/kibot.db`, `student_faces/`, `models/` and `vendor/` before updating code.
+1. Upload this package's **contents**, not the ZIP itself, to the `cloud-deployment` GitHub branch. Do not upload .env, data, vendor, real portraits, pretrained LBPH, or private credentials. Confirm permission to distribute the generic FER-2013 model before publication.
+2. Connect the cloud provider to your GitHub account and select `FYP-System/KiBot-Plus`, branch `cloud-deployment`. Choose Docker runtime and one instance. The Dockerfile installs headless OpenCV, Flask, LiteRT, Pillow and the pinned CPU liveness model. It launches Gunicorn in a single process with four threads, as a non-root user. Cloud provider must allow model downloads at image build and supply an HTTPS endpoint. Check build and model smoke-test logs. Start with at least 2 GB RAM and verify performance; increase as necessary. Hosting costs and resource availability vary. Do not assume free-tier resources suffice.
+3. Set secret environment variables using the provider's secret manager (not GitHub commits):
+   - `KIBOT_SECRET_KEY`: a random secret, at least 32 characters; e.g. generate using `python -c "import secrets; print(secrets.token_urlsafe(48))"` privately.
+   - `KIBOT_ADMIN_PASSWORD`: a unique strong administrator password of 16–128 characters. Use a password manager. Changing this value and redeploying updates the admin password; rotate the Flask secret as well to invalidate old login cookies when revoking access.
+   - `KIBOT_DATA_DIR` = `/var/lib/kibot` (Docker default).
+4. Attach a **persistent disk/volume** at `/var/lib/kibot`. Use a plan supporting disks. Never deploy real student records using ephemeral storage. The app stores the SQLite database, cropped faces and trained LBPH weights there. Restrict access and define retention/deletion and backups. Use only synthetic or consenting pilot data until your institution approves hosting, the storage location, data handling and retention. The source repository contains no student data.
+5. Set health path `/healthz`. Use the provider's HTTPS endpoint, not plain HTTP, and do not set `KIBOT_LOCAL_TEST=1` on the cloud. Avoid public anonymous access to the attendance portal; distribute accounts only to authorized testers. Configure platform-level access/rate controls as available. Do not expose the Flask development server. Don't use multiple replicas with the current in-memory session state and local SQLite.
+6. After deployment, verify logins, browser camera access, enrollment, recognition and liveness with consenting pilot participants and an isolated empty database. Check model load logs, liveness rejection, session deletion/ID reuse, CSV export and persistence across restart. Confirm other accounts cannot submit to a lecturer's session or view students outside assigned courses. Test virtual-camera/replay and network latency limitations before real use. No model accuracy guarantee is made.
 
-## Conversational project assistant
-The chatbot accepts free-text questions and follow-ups by retrieving code-aligned project knowledge. It works offline immediately and has no access to student records, passwords or attendance data. It is not a full language model in offline mode.
+## Local cloud-branch testing (administrator only)
 
-For generative answers to more varied KiBot+ questions, install Ollama on a compatible computer, start its local server, and download a model that fits its memory (for example, `ollama pull qwen2.5:3b`). See https://docs.ollama.com/quickstart. In the same terminal used to run KiBot+, configure the model name before starting Flask:
-```powershell
-$env:KIBOT_CHAT_MODEL="qwen2.5:3b"
-.\.venv\Scripts\python.exe app.py
-```
-Linux / Raspberry Pi:
-```bash
-export KIBOT_CHAT_MODEL=qwen2.5:3b
-source .venv/bin/activate && python app.py
-```
-Default Ollama URL is http://127.0.0.1:11434. For a Pi with limited RAM, you can configure `KIBOT_CHAT_URL` to point to a trusted model server on your private LAN instead (configure that server separately to accept private-LAN access; do not expose it publicly). If the optional AI is unavailable, the chatbot falls back to offline answers. AI responses can be imperfect and need review. Do not submit personal data through the assistant.
+Install Python 3.12 64-bit, create a virtual environment and install requirements; on Windows, use `python -m pip install -r requirements.txt` in the environment, or install `gunicorn` as an optional Linux-only runtime (it is not used for local Windows testing). Run `python setup_liveness.py`. Set `KIBOT_LOCAL_TEST=1`, `KIBOT_SECRET_KEY` and `KIBOT_ADMIN_PASSWORD` in your local terminal environment, then run `python app.py`. Open `http://127.0.0.1:5000`; this is **loopback-only**. Never use this local mode for public access. The online version is not the Raspberry Pi build; that remains in `main`.
 
-## Known limitations and safety
-- The current face recognition uses experimental LBPH and MiniFASNetV2 passive liveness is experimental and requires camera-specific validation. Do not use it for consequential real attendance without testing and manual review.
-- Facial expression classification uses a bundled FER-2013 CNN with LiteRT (or an installed compatible tflite_runtime). It reports expression categories, not internal emotional states. Unknown indicates unavailable prediction. Age estimation is not included.
-- Admin warnings are stored in the database; they do not send emails. Bar/unbar is manual.
-- No late/on-time classification, excuses, enrollment history snapshots, or student self-service are implemented.
-- Timestamps are stored in UTC. Attendance counts are based on completed sessions; during an active session, the report may show provisional results.
-- Camera handling is single-process. Run one Flask process for local testing. Do not expose this development server to the public Internet.
-- Use a strong `KIBOT_SECRET_KEY` environment variable and change the admin password before deployment. Biometric images require informed consent, limited retention and secure storage.
+## Verification included
 
-## Subsequent runs
-```bash
-cd ~/KiBot_FYP_code
-source .venv/bin/activate && python app.py
-```
-For an existing installation, preserve the virtual environment, database, face images, trained LBPH model and vendor directory. Install missing dependencies only. Do not rerun liveness setup if it already works.
+`python -m unittest discover -s tests -v` uses synthetic images with mocked recognition and liveness outcomes to verify authorized frame submission, blocking when liveness is negative/unavailable, capture, actual LBPH training, reporting, session deletion and ID reuse, CSRF and login checks. No actual biometric accuracy measurement or live cloud/browser deployment is claimed. Run these tests with the installed dependencies on a clean test machine. Docker builds additionally execute the original pinned model CPU smoke test. A smoke test measures compatibility only.
